@@ -13,6 +13,33 @@
     #include <unistd.h>
     #include <sys/mman.h>
 #endif
+
+#include <time.h>
+
+double time_wq   = 0.0;
+double time_wk   = 0.0;
+double time_wv   = 0.0;
+double time_wo   = 0.0;
+double time_w1   = 0.0;
+double time_w2   = 0.0;
+double time_w3   = 0.0;
+double time_wcls = 0.0;
+
+long count_wq   = 0;
+long count_wk   = 0;
+long count_wv   = 0;
+long count_wo   = 0;
+long count_w1   = 0;
+long count_w2   = 0;
+long count_w3   = 0;
+long count_wcls = 0;
+
+static inline double now_sec() {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec + ts.tv_nsec * 1e-9;
+}
+
 // ----------------------------------------------------------------------------
 // Transformer model
 
@@ -246,6 +273,7 @@ float* forward(Transformer* transformer, int token, int pos) {
     memcpy(x, content_row, dim*sizeof(*x));
 
     // forward all the layers
+    double t;
     for(unsigned long long l = 0; l < p->n_layers; l++) {
 
         // attention rmsnorm
@@ -257,9 +285,25 @@ float* forward(Transformer* transformer, int token, int pos) {
         s->v = s->value_cache + loff + pos * kv_dim;
 
         // qkv matmuls for this position
-        matmul(s->q, s->xb, w->wq + l*dim*dim, dim, dim);
-        matmul(s->k, s->xb, w->wk + l*dim*kv_dim, dim, kv_dim);
-        matmul(s->v, s->xb, w->wv + l*dim*kv_dim, dim, kv_dim);
+        t = now_sec();
+        
+        matmul(s->q, s->xb, w->wq + l*dim*dim, dim, dim); //260
+        
+        time_wq += now_sec() - t;
+        count_wq++;
+
+        t = now_sec();
+        matmul(s->k, s->xb, w->wk + l*dim*kv_dim, dim, kv_dim); //261
+
+        time_wk += now_sec() - t;
+        count_wk++;
+
+        t = now_sec();
+
+        matmul(s->v, s->xb, w->wv + l*dim*kv_dim, dim, kv_dim); //261
+
+        time_wv += now_sec() - t;
+        count_wv++;
 
         // RoPE relative positional encoding: complex-valued rotate q and k in each head
         for (int i = 0; i < dim; i+=2) {
@@ -317,10 +361,12 @@ float* forward(Transformer* transformer, int token, int pos) {
                 }
             }
         }
-
+        t = now_sec();
         // final matmul to get the output of the attention
-        matmul(s->xb2, s->xb, w->wo + l*dim*dim, dim, dim);
+        matmul(s->xb2, s->xb, w->wo + l*dim*dim, dim, dim); //322
 
+        time_wo += now_sec() - t;
+        count_wo++;
         // residual connection back into x
         for (int i = 0; i < dim; i++) {
             x[i] += s->xb2[i];
@@ -331,8 +377,20 @@ float* forward(Transformer* transformer, int token, int pos) {
 
         // Now for FFN in PyTorch we have: self.w2(F.silu(self.w1(x)) * self.w3(x))
         // first calculate self.w1(x) and self.w3(x)
-        matmul(s->hb, s->xb, w->w1 + l*dim*hidden_dim, dim, hidden_dim);
-        matmul(s->hb2, s->xb, w->w3 + l*dim*hidden_dim, dim, hidden_dim);
+        t = now_sec();
+
+        matmul(s->hb, s->xb, w->w1 + l*dim*hidden_dim, dim, hidden_dim); //334
+
+        time_w1 += now_sec() - t;
+        count_w1++;
+
+        t = now_sec();
+
+
+        matmul(s->hb2, s->xb, w->w3 + l*dim*hidden_dim, dim, hidden_dim);//335
+
+        time_w3 += now_sec() - t;
+        count_w3++;
 
         // SwiGLU non-linearity
         for (int i = 0; i < hidden_dim; i++) {
@@ -344,9 +402,14 @@ float* forward(Transformer* transformer, int token, int pos) {
             s->hb[i] = val;
         }
 
+        t = now_sec();
+        
         // final matmul to get the output of the ffn
-        matmul(s->xb, s->hb, w->w2 + l*dim*hidden_dim, hidden_dim, dim);
-
+        matmul(s->xb, s->hb, w->w2 + l*dim*hidden_dim, hidden_dim, dim); //348
+        
+        time_w2 += now_sec() - t;
+        count_w2++;
+        
         // residual connection
         for (int i = 0; i < dim; i++) {
             x[i] += s->xb[i];
@@ -356,8 +419,14 @@ float* forward(Transformer* transformer, int token, int pos) {
     // final rmsnorm
     rmsnorm(x, x, w->rms_final_weight, dim);
 
+    t = now_sec();
+
     // classifier into logits
     matmul(s->logits, x, w->wcls, p->dim, p->vocab_size);
+
+    time_wcls += now_sec() - t;
+    count_wcls++;
+
     return s->logits;
 }
 
@@ -968,6 +1037,40 @@ int main(int argc, char *argv[]) {
     free_sampler(&sampler);
     free_tokenizer(&tokenizer);
     free_transformer(&transformer);
+
+
+    double total =
+    time_wq + time_wk + time_wv + time_wo +
+    time_w1 + time_w2 + time_w3 + time_wcls;
+
+printf("\n\n=== MATMUL PROFILE ===\n");
+
+printf("WQ:   %8.4f s  %6.2f%%  calls=%ld\n",
+       time_wq, 100*time_wq/total, count_wq);
+
+printf("WK:   %8.4f s  %6.2f%%  calls=%ld\n",
+       time_wk, 100*time_wk/total, count_wk);
+
+printf("WV:   %8.4f s  %6.2f%%  calls=%ld\n",
+       time_wv, 100*time_wv/total, count_wv);
+
+printf("WO:   %8.4f s  %6.2f%%  calls=%ld\n",
+       time_wo, 100*time_wo/total, count_wo);
+
+printf("W1:   %8.4f s  %6.2f%%  calls=%ld\n",
+       time_w1, 100*time_w1/total, count_w1);
+
+printf("W2:   %8.4f s  %6.2f%%  calls=%ld\n",
+       time_w2, 100*time_w2/total, count_w2);
+
+printf("W3:   %8.4f s  %6.2f%%  calls=%ld\n",
+       time_w3, 100*time_w3/total, count_w3);
+
+printf("WCLS: %8.4f s  %6.2f%%  calls=%ld\n",
+       time_wcls, 100*time_wcls/total, count_wcls);
+
+printf("TOTAL MATMUL: %.4f s\n", total);
+
     return 0;
 }
 #endif
